@@ -40,30 +40,29 @@ def main():
     html = fetch_html()
     soup = BeautifulSoup(html, "html.parser")
 
-    # コンテンツ本体
+    # 本文コンテナ
     content = soup.find("div", class_="mw-parser-output") or soup
     log(f"Using content tag: {content.name}")
 
-    # h2一覧（デバッグ用）
+    # h2一覧（確認用）
     h2_list = content.find_all("h2")
     log(f"Found {len(h2_list)} <h2> tags:")
     for i, h2 in enumerate(h2_list, start=1):
         log(f"  h2[{i}]: {h2.get_text(' ', strip=True)}")
 
-    # 「銘柄一覧」h2の確認
+    # 「銘柄一覧」h2
     meigara_h2 = None
     for h2 in h2_list:
         if "銘柄一覧" in h2.get_text():
             meigara_h2 = h2
             break
     if not meigara_h2:
-        log("ERROR: '銘柄一覧' h2 not found.")
         raise RuntimeError("銘柄一覧セクションが見つかりませんでした。")
     log(f"'銘柄一覧' h2 OK: {meigara_h2.get_text(' ', strip=True)}")
 
     rows = []
 
-    # 「銘柄一覧」配下の h3 を都道府県とみなし、その区間内の li を全部拾う
+    # h3（都道府県）を走査
     h3_list = content.find_all("h3")
     log(f"Found {len(h3_list)} <h3> tags (prefecture candidates).")
 
@@ -72,7 +71,7 @@ def main():
         if not h3_text:
             continue
 
-        # この h3 が属している直近の h2 を確認し、「銘柄一覧」配下だけ対象に
+        # この h3 が「銘柄一覧」セクション内かチェック
         parent_h2 = h3.find_previous("h2")
         if not parent_h2:
             continue
@@ -80,29 +79,37 @@ def main():
             continue
 
         prefecture = h3_text
-        log(f"[PREF] {prefecture}")
 
-        # h3 から次の h3/h2 までの範囲をスキャン
-        tag = h3.next_sibling
+        # 見出しラッパ(div.mw-heading3 等)を考慮して、
+        # 「見出しを含むコンテナ」の次の兄弟から走査開始
+        heading_container = h3.parent
+        if not getattr(heading_container, "get", None) or \
+           "mw-heading" not in " ".join(heading_container.get("class", [])):
+            # 万が一クラスが違う場合は h3 自身を起点にする
+            heading_container = h3
+
+        tag = heading_container.next_sibling
         local_count = 0
         step = 0
 
+        log(f"[PREF] {prefecture}")
+
         while tag:
             step += 1
-            if step > 5000:
+            if step > 5000:  # 安全ブレーク
                 log(f"  [WARN] step limit under {prefecture}, breaking.")
                 break
 
-            # テキストノードなどはスキップ（ただし中にliはないのでOK）
+            # テキストノード等はスキップ
             if not getattr(tag, "name", None):
                 tag = tag.next_sibling
                 continue
 
-            # 次の都道府県 or 次セクションに到達したら終了
+            # 次の h3 / h2 が来たらこの都道府県ブロック終了
             if tag.name in ("h3", "h2"):
                 break
 
-            # この範囲内にある li をすべて拾う（ネストも含めて）
+            # このブロック内の li 全部を拾う
             for li in tag.find_all("li"):
                 entry = " ".join(li.stripped_strings).strip()
                 if entry:
@@ -115,7 +122,6 @@ def main():
 
     log(f"Total extracted rows: {len(rows)}")
 
-    # CSV 出力
     with open("nihonshu_meigara.csv", "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(["prefecture", "entry_raw"])
