@@ -25,10 +25,6 @@ dist/
 .idea/
 .vscode/
 
-# --- Project outputs / local data ---
-# 生成物（Wikipediaスクレイプ結果）
-nihonshu_meigara.csv
-
 # 任意の作業用フォルダ（作るなら）
 tmp/
 scratch/
