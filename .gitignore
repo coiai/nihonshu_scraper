@@ -1,0 +1,34 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyo
+
+# --- Virtualenv / Python tools ---
+venv/
+.venv/
+.python-version        # pyenv
+pip-wheel-metadata/
+.eggs/
+*.egg-info/
+.dist/
+build/
+dist/
+
+# --- Logs / caches ---
+*.log
+.cache/
+.pytest_cache/
+
+# --- OS / editor junk ---
+.DS_Store
+.idea/
+.vscode/
+
+# --- Project outputs / local data ---
+# 生成物（Wikipediaスクレイプ結果）
+nihonshu_meigara.csv
+
+# 任意の作業用フォルダ（作るなら）
+tmp/
+scratch/
