@@ -41,32 +41,31 @@ def split_main_and_kana(text: str):
 def parse_brewery_and_location(txt: str):
     """
     酒蔵行テキストから brewery, location を推定。
-    - brewery: 先頭〜最初のかっこの前
+    - brewery: 先頭〜最後の地名かっこの前（地名かっこがない場合は全体）
     - location: 全かっこの中で、ひらがな以外かつ 市/町/村/郡/区/道/府/県/都 を含む最後のもの
     """
     txt = txt.strip()
     if not txt:
         return "", ""
 
-    # brewery 名（最初のかっこの前）
-    first_paren_pos = min(
-        [p for p in [txt.find("（"), txt.find("(")] if p != -1] or [-1]
-    )
-    if first_paren_pos == -1:
-        brewery = txt
-    else:
-        brewery = txt[:first_paren_pos].strip()
-
-    # location 候補を全部見る
+    # location 候補を全部見る（地名を含むかっこを探す）
     loc = ""
-    for inside in re.findall(r"[（(]([^）)]+)[）)]", txt):
-        inside = inside.strip()
+    last_location_paren_end = -1
+    for match in re.finditer(r"[（(]([^）)]+)[）)]", txt):
+        inside = match.group(1).strip()
         # かなだけなら無視（ふりがな等）
         if kana_re.match(inside):
             continue
         # 地名っぽいなら候補に（最後の候補が優先される）
         if loc_hint_re.search(inside):
             loc = inside
+            last_location_paren_end = match.end()
+
+    # brewery 名（最後の地名かっこの前まで、地名かっこがない場合は全体）
+    if last_location_paren_end > 0:
+        brewery = txt[:match.start()].strip()
+    else:
+        brewery = txt.strip()
 
     return brewery, loc
 
@@ -79,22 +78,62 @@ def is_prefecture_heading_container(tag):
     classes = tag.get("class", [])
     return "mw-heading" in classes and "mw-heading3" in classes
 
-def find_following_ul(start_tag):
-    """Find the first ul tag following the start_tag, stopping at p/h2/h3."""
-    tag = start_tag.next_sibling
-    while tag:
-        if not getattr(tag, "name", None):
-            tag = tag.next_sibling
+def is_brewery_start(tag):
+    """Check if tag is a brewery start (p tag containing b as direct child)."""
+    if not tag or tag.name != "p":
+        return False
+    return tag.find("b", recursive=False) is not None
+
+def gather_brewery_lists(start_tag):
+    """
+    Gather all ul and dl tags following a brewery p tag until:
+    - Next brewery (p tag with b)
+    - Next prefecture heading (h2/h3 or mw-heading3 div)
+    Uses document-order traversal to respect brewery boundaries.
+    Returns list of (list_type, items) where list_type is 'ul' or 'dl'
+    """
+    lists = []
+    processed_tags = set()
+    
+    for element in start_tag.next_elements:
+        if not getattr(element, "name", None):
             continue
-        if tag.name == "ul":
-            return tag
-        if tag.name in ("p", "h2", "h3"):
-            return None
-        tag = tag.next_sibling
-    return None
+        
+        if id(element) in processed_tags:
+            continue
+        
+        if element.name == "p" and element.find("b", recursive=False):
+            break
+        
+        if element.name in ("h2", "h3"):
+            break
+        if is_prefecture_heading_container(element):
+            break
+        
+        if element.name == "ul":
+            processed_tags.add(id(element))
+            items = []
+            for li in element.find_all("li", recursive=False):
+                raw = " ".join(li.stripped_strings).strip()
+                if raw:
+                    items.append(raw)
+            if items:
+                lists.append(("ul", items))
+        
+        elif element.name == "dl":
+            processed_tags.add(id(element))
+            items = []
+            for dd in element.find_all("dd", recursive=False):
+                raw = " ".join(dd.stripped_strings).strip()
+                if raw:
+                    items.append(raw)
+            if items:
+                lists.append(("dl", items))
+    
+    return lists
 
 def process_brewery_block(p_tag, prefecture, rows):
-    """Process a single brewery block (p tag + following ul)."""
+    """Process a single brewery block (p tag + following ul/dl lists)."""
     txt = " ".join(p_tag.stripped_strings).strip()
     if not txt:
         return 0
@@ -105,28 +144,29 @@ def process_brewery_block(p_tag, prefecture, rows):
     if not brewery:
         return 0
     
-    ul = find_following_ul(p_tag)
-    if not ul:
+    lists = gather_brewery_lists(p_tag)
+    if not lists:
         return 0
     
     count = 0
-    for li in ul.find_all("li", recursive=False):
-        raw = " ".join(li.stripped_strings).strip()
-        if not raw:
-            continue
-        raw = re.sub(r'\[\d+\]', '', raw).strip()
-        if not raw:
-            continue
-        
-        brand, brand_kana, _ = split_main_and_kana(raw)
-        rows.append([
-            prefecture,
-            brewery,
-            location,
-            brand,
-            brand_kana,
-        ])
-        count += 1
+    for list_type, items in lists:
+        for raw in items:
+            raw = re.sub(r'\[\d+\]', '', raw).strip()
+            if not raw:
+                continue
+            
+            if raw.startswith("出典:"):
+                continue
+            
+            brand, brand_kana, _ = split_main_and_kana(raw)
+            rows.append([
+                prefecture,
+                brewery,
+                location,
+                brand,
+                brand_kana,
+            ])
+            count += 1
     
     return count
 
@@ -178,34 +218,28 @@ def main():
 
         local_count = 0
         processed_p_tags = set()
+        seen_current_h3 = False
         
-        tag = heading_container.next_sibling
-        while tag:
-            if not getattr(tag, "name", None):
-                tag = tag.next_sibling
+        for element in heading_container.next_elements:
+            if not getattr(element, "name", None):
                 continue
 
-            # 次の県 or セクションで終了 (check for prefecture-level heading containers)
-            if tag.name in ("h3", "h2") or is_prefecture_heading_container(tag):
+            if element.name == "h3":
+                if not seen_current_h3 and element == h3:
+                    seen_current_h3 = True
+                    continue
+                else:
+                    break
+            
+            if element.name == "h2":
+                break
+            if is_prefecture_heading_container(element):
                 break
 
-            if tag.name == "p":
-                if id(tag) not in processed_p_tags:
-                    processed_p_tags.add(id(tag))
-                    local_count += process_brewery_block(tag, prefecture, rows)
-            
-            elif tag.name == "div":
-                style = tag.get("style", "")
-                if "clear" in style and "both" in style:
-                    tag = tag.next_sibling
-                    continue
-                
-                for p_tag in tag.find_all("p", recursive=True):
-                    if id(p_tag) not in processed_p_tags:
-                        processed_p_tags.add(id(p_tag))
-                        local_count += process_brewery_block(p_tag, prefecture, rows)
-
-            tag = tag.next_sibling
+            if element.name == "p" and element.find("b", recursive=False):
+                if id(element) not in processed_p_tags:
+                    processed_p_tags.add(id(element))
+                    local_count += process_brewery_block(element, prefecture, rows)
 
         log(f"  [PREF DONE] {prefecture}: {local_count} brands")
 
