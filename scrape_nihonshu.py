@@ -70,6 +70,15 @@ def parse_brewery_and_location(txt: str):
 
     return brewery, loc
 
+def is_prefecture_heading_container(tag):
+    """Check if tag is a prefecture-level heading container (mw-heading3 div)."""
+    if not tag or not getattr(tag, "name", None):
+        return False
+    if tag.name != "div":
+        return False
+    classes = tag.get("class", [])
+    return "mw-heading" in classes and "mw-heading3" in classes
+
 def find_following_ul(start_tag):
     """Find the first ul tag following the start_tag, stopping at p/h2/h3."""
     tag = start_tag.next_sibling
@@ -176,8 +185,8 @@ def main():
                 tag = tag.next_sibling
                 continue
 
-            # 次の県 or セクションで終了
-            if tag.name in ("h3", "h2"):
+            # 次の県 or セクションで終了 (check for prefecture-level heading containers)
+            if tag.name in ("h3", "h2") or is_prefecture_heading_container(tag):
                 break
 
             if tag.name == "p":
@@ -186,6 +195,11 @@ def main():
                     local_count += process_brewery_block(tag, prefecture, rows)
             
             elif tag.name == "div":
+                style = tag.get("style", "")
+                if "clear" in style and "both" in style:
+                    tag = tag.next_sibling
+                    continue
+                
                 for p_tag in tag.find_all("p", recursive=True):
                     if id(p_tag) not in processed_p_tags:
                         processed_p_tags.add(id(p_tag))
