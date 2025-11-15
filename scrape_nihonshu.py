@@ -1,25 +1,8 @@
-import requests
+import argparse
 from bs4 import BeautifulSoup
 import csv
 import re
-
-API_URL = "https://ja.wikipedia.org/w/api.php"
-
-HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/120.0.0.0 Safari/537.36"
-    )
-}
-
-PARAMS = {
-    "action": "parse",
-    "page": "日本酒の銘柄一覧",
-    "prop": "text",
-    "format": "json",
-    "formatversion": 2,
-}
+from pathlib import Path
 
 kana_re = re.compile(r'^[ぁ-んァ-ンー・･ｦ-ﾟ\s]+$')
 loc_hint_re = re.compile(r'[市町村郡区道府県都]')
@@ -27,15 +10,11 @@ loc_hint_re = re.compile(r'[市町村郡区道府県都]')
 def log(msg: str):
     print(f"[LOG] {msg}")
 
-def fetch_html() -> str:
-    log("Requesting Wikipedia API...")
-    res = requests.get(API_URL, headers=HEADERS, params=PARAMS)
-    log(f"Response status: {res.status_code}")
-    res.raise_for_status()
-    data = res.json()
-    if "parse" not in data or "text" not in data["parse"]:
-        raise RuntimeError("Invalid API response structure.")
-    html = data["parse"]["text"]
+def load_html(html_path: str) -> str:
+    """Load HTML from local file."""
+    log(f"Loading HTML from: {html_path}")
+    with open(html_path, 'r', encoding='utf-8') as f:
+        html = f.read()
     log(f"HTML length: {len(html)}")
     return html
 
@@ -91,8 +70,64 @@ def parse_brewery_and_location(txt: str):
 
     return brewery, loc
 
+def find_following_ul(start_tag):
+    """Find the first ul tag following the start_tag, stopping at p/h2/h3."""
+    tag = start_tag.next_sibling
+    while tag:
+        if not getattr(tag, "name", None):
+            tag = tag.next_sibling
+            continue
+        if tag.name == "ul":
+            return tag
+        if tag.name in ("p", "h2", "h3"):
+            return None
+        tag = tag.next_sibling
+    return None
+
+def process_brewery_block(p_tag, prefecture, rows):
+    """Process a single brewery block (p tag + following ul)."""
+    txt = " ".join(p_tag.stripped_strings).strip()
+    if not txt:
+        return 0
+    
+    txt = txt.replace("[編集]", "").strip()
+    
+    brewery, location = parse_brewery_and_location(txt)
+    if not brewery:
+        return 0
+    
+    ul = find_following_ul(p_tag)
+    if not ul:
+        return 0
+    
+    count = 0
+    for li in ul.find_all("li", recursive=False):
+        raw = " ".join(li.stripped_strings).strip()
+        if not raw:
+            continue
+        raw = re.sub(r'\[\d+\]', '', raw).strip()
+        if not raw:
+            continue
+        
+        brand, brand_kana, _ = split_main_and_kana(raw)
+        rows.append([
+            prefecture,
+            brewery,
+            location,
+            brand,
+            brand_kana,
+        ])
+        count += 1
+    
+    return count
+
 def main():
-    html = fetch_html()
+    parser = argparse.ArgumentParser(description='Scrape Japanese sake brands from Wikipedia HTML')
+    parser.add_argument('--html', type=str, default='日本酒の銘柄一覧 - Wikipedia.html',
+                        help='Path to the HTML file (default: 日本酒の銘柄一覧 - Wikipedia.html)')
+    args = parser.parse_args()
+    
+    html = load_html(args.html)
     soup = BeautifulSoup(html, "html.parser")
 
     content = soup.find("div", class_="mw-parser-output") or soup
@@ -132,18 +167,11 @@ def main():
         if "mw-heading" not in " ".join(heading_container.get("class", [])):
             heading_container = h3
 
-        tag = heading_container.next_sibling
-        current_brewery = ""
-        current_location = ""
         local_count = 0
-        step = 0
-
+        processed_p_tags = set()
+        
+        tag = heading_container.next_sibling
         while tag:
-            step += 1
-            if step > 8000:
-                log(f"  [WARN] step limit under {prefecture}, break.")
-                break
-
             if not getattr(tag, "name", None):
                 tag = tag.next_sibling
                 continue
@@ -152,40 +180,20 @@ def main():
             if tag.name in ("h3", "h2"):
                 break
 
-            # 酒蔵行候補
-            if tag.name in ("p", "div"):
-                txt = " ".join(tag.stripped_strings).strip()
-                if txt:
-                    brewery, loc = parse_brewery_and_location(txt)
-                    # brewery がそれなりにあれば更新
-                    if brewery:
-                        current_brewery = brewery
-                        if loc:
-                            current_location = loc
-                tag = tag.next_sibling
-                continue
-
-            # 銘柄リスト（直前に brewery 情報がある前提）
-            if tag.name == "ul" and current_brewery:
-                for li in tag.find_all("li", recursive=False):
-                    raw = " ".join(li.stripped_strings).strip()
-                    if not raw:
-                        continue
-                    brand, brand_kana, _ = split_main_and_kana(raw)
-                    rows.append([
-                        prefecture,
-                        current_brewery,
-                        current_location,
-                        brand,
-                        brand_kana,
-                    ])
-                    local_count += 1
-                tag = tag.next_sibling
-                continue
+            if tag.name == "p":
+                if id(tag) not in processed_p_tags:
+                    processed_p_tags.add(id(tag))
+                    local_count += process_brewery_block(tag, prefecture, rows)
+            
+            elif tag.name == "div":
+                for p_tag in tag.find_all("p", recursive=True):
+                    if id(p_tag) not in processed_p_tags:
+                        processed_p_tags.add(id(p_tag))
+                        local_count += process_brewery_block(p_tag, prefecture, rows)
 
             tag = tag.next_sibling
 
-        log(f"  [PREF DONE] {prefecture}: {local_count} rows")
+        log(f"  [PREF DONE] {prefecture}: {local_count} brands")
 
     log(f"Total extracted rows: {len(rows)}")
 
@@ -195,7 +203,7 @@ def main():
         writer.writerow(["prefecture", "brewery", "location", "brand", "brand_kana"])
         writer.writerows(rows)
 
-    print(f"{len(rows)} rows written.")
+    print(f"{len(rows)} rows written to nihonshu_meigara.csv")
 
 if __name__ == "__main__":
     main()
